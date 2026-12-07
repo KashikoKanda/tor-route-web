@@ -5,100 +5,119 @@ torbridge - noi SOCKS5 tren may minh vao Tor dang chay tren host tu xa.
     python3 torbridge.py --server tor-route.onrender.com --token <TOR_API_TOKEN>
 
 Sau khi chay, extension/trinh duyet tro vao 127.0.0.1:9050 nhu Tor cuc bo.
-Moi ket noi TCP duoc boc qua HTTPS (cong 443) toi /tunnel cua torweb,
-nen mang chan Tor truc tiep (DPI, firewall) van dung duoc.
+Mac dinh dung WebSocket qua HTTPS (cong 443) - chay duoc ca tren Render,
+vi Render khong stream duoc request body kieu chunked.
 
 Chi dung thu vien chuan Python 3.9+.
 """
 
 import argparse
+import base64
+import os
 import socket
 import ssl
+import struct
 import sys
 import threading
 
 BUF = 65536
 
 
-class ChunkedReader:
-    """Doc than response chunked tu socket."""
-
-    def __init__(self, sock, initial=b""):
-        self.sock = sock
-        self.buf = initial
-        self.done = False
-
-    def _fill(self):
-        data = self.sock.recv(BUF)
-        if not data:
-            self.done = True
-            return False
-        self.buf += data
-        return True
-
-    def _readline(self):
-        while b"\r\n" not in self.buf:
-            if not self._fill():
-                return b""
-        line, _, self.buf = self.buf.partition(b"\r\n")
-        return line
-
-    def read(self, n=BUF):
-        if self.done:
-            return b""
-        while True:
-            line = self._readline()
-            if not line:
-                self.done = True
-                return b""
-            try:
-                size = int(line.strip().split(b";")[0] or b"0", 16)
-            except ValueError:
-                self.done = True
-                return b""
-            if size == 0:
-                self.done = True
-                return b""
-            while len(self.buf) < size:
-                if not self._fill():
-                    self.done = True
-                    return b""
-            out, self.buf = self.buf[:size], self.buf[size:]
-            if self.buf.startswith(b"\r\n"):
-                self.buf = self.buf[2:]
-            return out
-
-
-def open_tunnel(host, port, token, path="/tunnel", use_tls=True, timeout=25):
+# ---------------------------------------------------------------------------
+# WebSocket
+# ---------------------------------------------------------------------------
+def ws_connect(host, port, token, use_tls=True, timeout=25):
     raw = socket.create_connection((host, port), timeout=timeout)
     if use_tls:
-        ctx = ssl.create_default_context()
-        sock = ctx.wrap_socket(raw, server_hostname=host)
+        sock = ssl.create_default_context().wrap_socket(raw, server_hostname=host)
     else:
         sock = raw
-    sock.settimeout(None)
+    key = base64.b64encode(os.urandom(16)).decode()
     req = (
-        "POST %s HTTP/1.1\r\nHost: %s\r\nX-Tor-Token: %s\r\n"
-        "Transfer-Encoding: chunked\r\nContent-Type: application/octet-stream\r\n"
-        "Connection: keep-alive\r\n\r\n" % (path, host, token)
+        "GET /ws HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+        "Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\nX-Tor-Token: %s\r\n\r\n"
+        % (host, key, token)
     )
     sock.sendall(req.encode())
     buf = b""
     while b"\r\n\r\n" not in buf:
         data = sock.recv(4096)
         if not data:
-            raise RuntimeError("server dong ket noi khi mo tunnel")
+            raise RuntimeError("server dong ket noi khi mo websocket")
         buf += data
     head, _, rest = buf.partition(b"\r\n\r\n")
     status = head.split(b"\r\n")[0].decode("utf-8", "replace")
-    if " 200" not in status:
-        raise RuntimeError("tunnel bi tu choi: " + status)
+    if " 101" not in status:
+        raise RuntimeError("websocket bi tu choi: " + status)
+    sock.settimeout(None)
     return sock, rest
 
 
-def pipe_client(client, host, port, token, use_tls):
+def ws_send(sock, payload, opcode=0x2):
+    if not payload:
+        return
+    mask = os.urandom(4)
+    n = len(payload)
+    head = bytearray([0x80 | opcode])
+    if n < 126:
+        head.append(0x80 | n)
+    elif n < 65536:
+        head.append(0x80 | 126)
+        head += struct.pack(">H", n)
+    else:
+        head.append(0x80 | 127)
+        head += struct.pack(">Q", n)
+    body = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+    sock.sendall(bytes(head) + mask + body)
+
+
+class FrameReader:
+    """Doc frame WebSocket tu socket, giu lai phan du da doc."""
+
+    def __init__(self, sock, initial=b""):
+        self.sock = sock
+        self.buf = initial
+
+    def _need(self, n):
+        while len(self.buf) < n:
+            data = self.sock.recv(BUF)
+            if not data:
+                raise EOFError
+            self.buf += data
+
+    def read(self):
+        self._need(2)
+        opcode = self.buf[0] & 0x0F
+        masked = self.buf[1] & 0x80
+        n = self.buf[1] & 0x7F
+        idx = 2
+        if n == 126:
+            self._need(4)
+            n = struct.unpack(">H", self.buf[2:4])[0]
+            idx = 4
+        elif n == 127:
+            self._need(10)
+            n = struct.unpack(">Q", self.buf[2:10])[0]
+            idx = 10
+        mask = None
+        if masked:
+            self._need(idx + 4)
+            mask = self.buf[idx:idx + 4]
+            idx += 4
+        self._need(idx + n)
+        data = self.buf[idx:idx + n]
+        self.buf = self.buf[idx + n:]
+        if mask:
+            data = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+        return opcode, data
+
+
+# ---------------------------------------------------------------------------
+# Bridge
+# ---------------------------------------------------------------------------
+def pipe_ws(client, host, port, token, use_tls):
     try:
-        sock, rest = open_tunnel(host, port, token, use_tls=use_tls)
+        sock, rest = ws_connect(host, port, token, use_tls=use_tls)
     except Exception as exc:  # noqa: BLE001
         sys.stderr.write("[bridge] khong mo duoc tunnel: %s\n" % exc)
         try:
@@ -113,29 +132,32 @@ def pipe_client(client, host, port, token, use_tls):
                 data = client.recv(BUF)
                 if not data:
                     break
-                sock.sendall(b"%x\r\n" % len(data) + data + b"\r\n")
+                ws_send(sock, data, 0x2)
         except OSError:
             pass
         finally:
             try:
-                sock.sendall(b"0\r\n\r\n")
+                ws_send(sock, b"", 0x8)
             except OSError:
                 pass
 
     threading.Thread(target=client_to_server, daemon=True).start()
 
-    reader = ChunkedReader(sock, rest)
+    reader = FrameReader(sock, rest)
     try:
         while True:
-            data = reader.read()
-            if not data:
+            opcode, data = reader.read()
+            if opcode == 0x8:
                 break
-            client.sendall(data)
-    except OSError:
+            if opcode == 0x9:
+                ws_send(sock, data, 0xA)
+                continue
+            if data:
+                client.sendall(data)
+    except (EOFError, OSError):
         pass
     finally:
-        # shutdown truoc close: close() don thuan khong gui FIN khi thread khac
-        # dang block trong recv, client se khong bao gio thay EOF.
+        # shutdown truoc close: close() khong gui FIN khi thread khac dang recv
         for s in (sock, client):
             try:
                 s.shutdown(socket.SHUT_RDWR)
@@ -151,8 +173,9 @@ def main():
     ap = argparse.ArgumentParser(description="Cau SOCKS5 cua may vao Tor tren host")
     ap.add_argument("--server", required=True, help="host cua torweb, vd tor-route.onrender.com")
     ap.add_argument("--token", default="", help="TOR_API_TOKEN cua service")
-    ap.add_argument("--listen", default="127.0.0.1:9050", help="dia chi SOCKS5 noi bo (mac dinh 127.0.0.1:9050)")
-    ap.add_argument("--port", type=int, default=443, help="cong HTTPS cua server (mac dinh 443)")
+    ap.add_argument("--listen", default="127.0.0.1:9050",
+                    help="dia chi SOCKS5 noi bo (mac dinh 127.0.0.1:9050)")
+    ap.add_argument("--port", type=int, default=443, help="cong cua server (mac dinh 443)")
     ap.add_argument("--no-tls", action="store_true", help="dung HTTP thuong (test noi bo)")
     args = ap.parse_args()
 
@@ -163,12 +186,13 @@ def main():
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind((listen_host, listen_port))
     srv.listen(128)
-    print("torbridge: SOCKS5 %s:%d -> %s%s/tunnel"
-          % (listen_host, listen_port, args.server, "" if not args.no_tls else " (http)"))
+    print("torbridge: SOCKS5 %s:%d -> %s:%d/ws (%s)"
+          % (listen_host, listen_port, args.server, args.port,
+             "https" if not args.no_tls else "http"), flush=True)
     try:
         while True:
-            client, addr = srv.accept()
-            threading.Thread(target=pipe_client,
+            client, _addr = srv.accept()
+            threading.Thread(target=pipe_ws,
                              args=(client, args.server, args.port, args.token, not args.no_tls),
                              daemon=True).start()
     except KeyboardInterrupt:

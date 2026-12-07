@@ -11,6 +11,8 @@ torweb - Tor proxy service chay tren host (Render/Fly/Northflank...).
 Chi dung thu vien chuan Python 3.9+.
 """
 
+import base64
+import hashlib
 import json
 import os
 import re
@@ -267,6 +269,47 @@ TOR = TorService()
 # ---------------------------------------------------------------------------
 # HTTP
 # ---------------------------------------------------------------------------
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+def ws_accept(key):
+    return base64.b64encode(hashlib.sha1((key + WS_GUID).encode()).digest()).decode()
+
+
+def ws_send(sock, payload, opcode=0x2):
+    if not payload:
+        return
+    head = bytearray([0x80 | opcode])
+    n = len(payload)
+    if n < 126:
+        head.append(n)
+    elif n < 65536:
+        head.append(126)
+        head += struct.pack(">H", n)
+    else:
+        head.append(127)
+        head += struct.pack(">Q", n)
+    sock.sendall(bytes(head) + payload)
+
+
+def ws_recv(rfile):
+    head = rfile.read(2)
+    if len(head) < 2:
+        return None, b""
+    opcode = head[0] & 0x0F
+    masked = head[1] & 0x80
+    n = head[1] & 0x7F
+    if n == 126:
+        n = struct.unpack(">H", rfile.read(2))[0]
+    elif n == 127:
+        n = struct.unpack(">Q", rfile.read(8))[0]
+    mask = rfile.read(4) if masked else None
+    data = rfile.read(n) if n else b""
+    if mask:
+        data = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+    return opcode, data
+
+
 INDEX_HTML = """<!doctype html><html lang="vi"><meta charset="utf-8">
 <title>Tor Route</title><style>
 body{background:#101014;color:#e8e8ee;font:14px/1.5 system-ui,sans-serif;margin:0;padding:24px}
@@ -330,6 +373,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.wfile.write(data)
         if not self._authorized(q):
             return self._json({"error": "sai token"}, 401)
+        if u.path == "/ws":
+            if not self._authorized(q):
+                return self._json({"error": "sai token"}, 401)
+            return self._ws()
         if u.path == "/status":
             return self._json(TOR.status())
         if u.path == "/exit":
@@ -452,6 +499,81 @@ class Handler(BaseHTTPRequestHandler):
             except OSError:
                 pass
             self.close_connection = True
+
+
+    # --- websocket tunnel (dung cho host chan stream request body, vd Render) ---
+    def _ws(self):
+        key = self.headers.get("Sec-WebSocket-Key")
+        if not key:
+            return self._json({"error": "thieu Sec-WebSocket-Key"}, 400)
+        host, port = TUNNEL_UPSTREAM.split(":")
+        try:
+            upstream = socket.create_connection((host, int(port)), timeout=15)
+        except OSError as exc:
+            return self._json({"error": "upstream: %s" % exc}, 502)
+        upstream.settimeout(None)
+
+        self.close_connection = True
+        self.send_response(101, "Switching Protocols")
+        self.send_header("Upgrade", "websocket")
+        self.send_header("Connection", "Upgrade")
+        self.send_header("Sec-WebSocket-Accept", ws_accept(key))
+        self.end_headers()
+        try:
+            self.wfile.flush()
+        except OSError:
+            upstream.close()
+            return
+
+        self.connection.settimeout(None)
+        stop = threading.Event()
+
+        def upstream_to_ws():
+            try:
+                while not stop.is_set():
+                    data = upstream.recv(65536)
+                    if not data:
+                        break
+                    ws_send(self.connection, data, 0x2)
+            except OSError:
+                pass
+            finally:
+                stop.set()
+                try:
+                    ws_send(self.connection, b"", 0x8)
+                except OSError:
+                    pass
+                try:
+                    self.connection.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+        threading.Thread(target=upstream_to_ws, daemon=True).start()
+
+        try:
+            while not stop.is_set():
+                opcode, data = ws_recv(self.rfile)
+                if opcode is None:
+                    break
+                if opcode == 0x8:
+                    break
+                if opcode == 0x9:
+                    ws_send(self.connection, data, 0xA)
+                    continue
+                if opcode in (0x1, 0x2) and data:
+                    upstream.sendall(data)
+        except OSError:
+            pass
+        finally:
+            stop.set()
+            try:
+                upstream.close()
+            except OSError:
+                pass
+            try:
+                self.connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
 
 
 def main():
