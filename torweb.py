@@ -95,17 +95,42 @@ def socks_fetch(url, host=SOCKS_HOST, port=SOCKS_PORT, timeout=25):
     return body.decode("utf-8", "replace")
 
 
+def _cf_trace():
+    raw = socks_fetch("https://www.cloudflare.com/cdn-cgi/trace")
+    data = dict(line.split("=", 1) for line in raw.splitlines() if "=" in line)
+    ip = data.get("ip")
+    if not ip:
+        raise RuntimeError("khong doc duoc ip tu cloudflare")
+    return {"ok": True, "ip": ip, "country": (data.get("loc") or "").upper() or None,
+            "country_name": None, "org": "Cloudflare trace"}
+
+
+def _ipwho():
+    data = json.loads(socks_fetch(CHECK_URL))
+    if data.get("success") is False:
+        raise RuntimeError(data.get("message") or "ipwho tu choi")
+    return {"ok": True, "ip": data.get("ip"),
+            "country": (data.get("country_code") or "").upper() or None,
+            "country_name": data.get("country"),
+            "org": (data.get("connection") or {}).get("org")}
+
+
+def _ipify():
+    data = json.loads(socks_fetch("https://api.ipify.org?format=json"))
+    return {"ok": True, "ip": data.get("ip"), "country": None,
+            "country_name": None, "org": None}
+
+
 def exit_info():
-    try:
-        data = json.loads(socks_fetch(CHECK_URL))
-        if data.get("success") is False:
-            return {"ok": False, "error": data.get("message") or "check failed"}
-        return {"ok": True, "ip": data.get("ip"),
-                "country": (data.get("country_code") or "").upper() or None,
-                "country_name": data.get("country"),
-                "org": (data.get("connection") or {}).get("org")}
-    except Exception as exc:  # noqa: BLE001
-        return {"ok": False, "error": str(exc)}
+    errors = []
+    for probe in (_cf_trace, _ipwho, _ipify):
+        try:
+            info = probe()
+            if info.get("ip"):
+                return info
+        except Exception as exc:  # noqa: BLE001
+            errors.append("%s: %s" % (probe.__name__.lstrip("_"), exc))
+    return {"ok": False, "error": " | ".join(errors)}
 
 
 # ---------------------------------------------------------------------------
