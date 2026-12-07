@@ -117,7 +117,8 @@ class TorControl:
         self.buf = b""
 
     def __enter__(self):
-        self.connect()
+        if self.sock is None:
+            self.connect()
         return self
 
     def __exit__(self, *exc):
