@@ -108,7 +108,14 @@ def socks_request(method, url, headers=None, body=None, host=SOCKS_HOST,
             out += rest[:size]
             buf = rest[size + 2:]
         body = out
-    return body.decode("utf-8", "replace")
+    text = body[:max_bytes].decode("utf-8", "replace")
+    return {"status": status_code, "status_line": status_line,
+            "headers": head.decode("latin-1", "replace")[:2000], "body": text,
+            "bytes": len(body)}
+
+
+def socks_fetch(url, host=SOCKS_HOST, port=SOCKS_PORT, timeout=25):
+    return socks_request("GET", url, host=host, port=port, timeout=timeout)["body"]
 
 
 def _cf_trace():
